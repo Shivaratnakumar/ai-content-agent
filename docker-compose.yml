@@ -1,0 +1,16 @@
+services:
+  postgres:
+    image: postgres:17
+    container_name: ai-content-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: aiagent
+      POSTGRES_PASSWORD: localdevpassword
+      POSTGRES_DB: ai_content_agent
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+volumes:
+  postgres_data:

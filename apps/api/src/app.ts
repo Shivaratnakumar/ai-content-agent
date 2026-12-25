@@ -1,0 +1,15 @@
+import express from "express";
+import { postRouter } from "./modules/posts/post.routes";
+
+export const app = express();
+
+app.use(express.json({ limit: "16kb" }));
+
+app.get("/health", (_req, res) => {
+  res.json({
+    status: "OK",
+    service: "ai-content-agent"
+  });
+});
+
+app.use("/api/posts", postRouter);
