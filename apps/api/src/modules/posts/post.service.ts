@@ -1,13 +1,35 @@
 import { zodTextFormat } from "openai/helpers/zod";
-import { openai } from "../../config/openai";
-import {
-  GeneratedPostSchema
-} from "./post.schema";
 
-export async function generatePost(
-  topic: string,
-  audience = "Software engineers and tech leads"
+import { openai } from "../../config/openai";
+import { prisma } from "../../config/prisma";
+import { GeneratedPostSchema } from "./post.schema";
+
+export async function generatePostForTopic(
+  topicId: string
 ) {
+  const topic = await prisma.topic.findUnique({
+    where: { id: topicId }
+  });
+
+  if (!topic) {
+    throw new Error("TOPIC_NOT_FOUND");
+  }
+
+  if (!topic.isActive) {
+    throw new Error("TOPIC_INACTIVE");
+  }
+
+  const previousPosts = await prisma.post.findMany({
+    where: { topicId },
+    select: { angle: true },
+    orderBy: { createdAt: "desc" },
+    take: 10
+  });
+
+  const previousAngles = previousPosts.map(
+    post => post.angle
+  );
+
   const response = await openai.responses.parse({
     model: process.env.OPENAI_MODEL || "gpt-4o-mini",
 
@@ -15,33 +37,30 @@ export async function generatePost(
       {
         role: "system",
         content: `
-You are an experienced technical content writer.
+You write insightful technical LinkedIn posts.
 
-Write professional LinkedIn posts.
-
-Rules:
-- Use a conversational, insightful tone.
-- Avoid generic motivational content.
-- Include practical engineering perspectives.
-- Start with an engaging hook.
-- Keep the post between 150 and 250 words.
-- Use short paragraphs.
-- Include 3 to 5 relevant hashtags.
-- Do not invent statistics or citations.
-- Do not claim to have researched current events.
+Requirements:
+- Professional, natural language.
+- Practical engineering insights.
+- 150 to 250 words.
+- Engaging opening hook.
+- Short paragraphs.
+- 3 to 5 relevant hashtags.
+- Avoid generic motivational statements.
+- Avoid fabricated facts and statistics.
 - Do not invent personal experiences.
-- Return the requested structured output.
+- Do not claim to have researched current news.
+- Avoid repeating previously used angles.
         `
       },
       {
         role: "user",
-        content: `
-Topic: ${topic}
-
-Target audience: ${audience}
-
-Generate one original LinkedIn post.
-        `
+        content: JSON.stringify({
+          topic: topic.name,
+          audience: topic.audience,
+          tone: topic.tone,
+          previousAngles
+        })
       }
     ],
 
@@ -53,11 +72,22 @@ Generate one original LinkedIn post.
     }
   });
 
-  if (!response.output_parsed) {
-    throw new Error(
-      "AI did not return a valid generated post"
-    );
+  const generated = response.output_parsed;
+
+  if (!generated) {
+    throw new Error("GENERATION_FAILED");
   }
 
-  return response.output_parsed;
+  const post = await prisma.post.create({
+    data: {
+      topicId,
+      title: generated.title,
+      angle: generated.angle,
+      content: generated.content,
+      hashtags: generated.hashtags,
+      status: "DRAFT"
+    }
+  });
+
+  return post;
 }

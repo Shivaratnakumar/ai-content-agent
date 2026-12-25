@@ -1,0 +1,46 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum PostStatus {
+  DRAFT
+  APPROVED
+  REJECTED
+}
+
+model Topic {
+  id        String   @id @default(uuid())
+  name      String
+  audience  String
+  tone      String   @default("Professional")
+  isActive  Boolean  @default(true)
+
+  posts     Post[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model Post {
+  id        String     @id @default(uuid())
+  topicId   String
+
+  title     String
+  angle     String
+  content   String
+  hashtags  String[]
+
+  status    PostStatus @default(DRAFT)
+
+  topic     Topic      @relation(fields: [topicId], references: [id])
+
+  createdAt DateTime   @default(now())
+  updatedAt DateTime   @updatedAt
+
+  @@index([topicId, createdAt])
+}

@@ -4,11 +4,13 @@ AI Content Agent is a TypeScript/Express API that generates structured LinkedIn-
 
 ## Features
 
-- Generate original technical or professional LinkedIn posts
+- Create and manage reusable content topics
+- Generate original technical or professional LinkedIn posts from active topics
+- Save generated posts as drafts and approve or reject them
 - Produce structured JSON output with Zod validation
 - Configure the OpenAI model through environment variables
 - Return consistent validation and server error responses
-- Include a PostgreSQL 17 service for future persistence or application data
+- Persist topics and posts in PostgreSQL with Prisma
 - Provide a health endpoint for service checks
 
 ## Tech Stack
@@ -18,6 +20,7 @@ AI Content Agent is a TypeScript/Express API that generates structured LinkedIn-
 - **API:** Express 5
 - **AI SDK:** OpenAI Node SDK
 - **Validation:** Zod
+- **Database access:** Prisma ORM
 - **Development:** `tsx`
 - **Database service:** PostgreSQL 17 via Docker Compose
 
@@ -27,19 +30,29 @@ AI Content Agent is a TypeScript/Express API that generates structured LinkedIn-
 ai-content-agent/
 |-- apps/
 |   `-- api/
-|       |-- src/
-|       |   |-- config/
-|       |   |   `-- openai.ts
-|       |   |-- modules/
-|       |   |   `-- posts/
-|       |   |       |-- post.routes.ts
-|       |   |       |-- post.schema.ts
-|       |   |       `-- post.service.ts
-|       |   |-- app.ts
-|       |   `-- server.ts
-|       |-- .env
-|       |-- package.json
-|       `-- package-lock.json
+|           |-- prisma/
+|           |   |-- migrations/
+|           |   `-- schema.prisma
+|           |-- src/
+|           |   |-- config/
+|           |   |   |-- openai.ts
+|           |   |   `-- prisma.ts
+|           |   |-- modules/
+|           |   |   |-- posts/
+|           |   |   |   |-- post.routes.ts
+|           |   |   |   |-- post.schema.ts
+|           |   |   |   `-- post.service.ts
+|           |   |   `-- topics/
+|           |   |       |-- topic.routes.ts
+|           |   |       `-- topic.schema.ts
+|           |   |-- app.ts
+|           |   `-- server.ts
+|           |-- .env
+|           |-- .gitignore
+|           |-- package.json
+|           |-- package-lock.json
+|           |-- prisma.config.ts
+|           `-- tsconfig.json
 |-- docker-compose.yml
 |-- package.json
 `-- package-lock.json
@@ -47,12 +60,12 @@ ai-content-agent/
 
 ## How It Works
 
-1. A client sends a topic and optional audience to `POST /api/posts/generate`.
-2. Express parses JSON with a 16 KB request-size limit.
-3. Zod validates the request.
-4. The API sends a system prompt and the supplied topic/audience to OpenAI.
-5. The OpenAI response is parsed into the generated post schema.
-6. The API returns the structured post as JSON.
+1. A client creates a topic with its audience and optional writing tone.
+2. The client requests generation using that topic's ID.
+3. The API checks that the topic exists and is active, and loads recent post angles to reduce repetition.
+4. The API sends the topic details to OpenAI and parses the response into the generated post schema.
+5. The API saves the generated post with `DRAFT` status and returns it.
+6. A client can list posts, then approve or reject a draft.
 
 ## Prerequisites
 
@@ -63,13 +76,14 @@ ai-content-agent/
 
 ## Environment Variables
 
-The API loads environment variables from `apps/api/.env` and supports the following values:
+The API and Prisma load environment variables from `apps/api/.env`. Configure:
 
 | Variable | Required | Default | Description |
 |---|---:|---|---|
 | `PORT` | No | `3000` | HTTP port used by the Express server |
 | `OPENAI_API_KEY` | Yes | None | OpenAI API credential |
 | `OPENAI_MODEL` | No | `gpt-4o-mini` | OpenAI model used for post generation |
+| `DATABASE_URL` | Yes | None | PostgreSQL connection string |
 
 Create or update `apps/api/.env`:
 
@@ -77,9 +91,10 @@ Create or update `apps/api/.env`:
 PORT=3000
 OPENAI_API_KEY=your-openai-api-key
 OPENAI_MODEL=gpt-4o-mini
+DATABASE_URL=postgresql://aiagent:localdevpassword@localhost:5433/ai_content_agent?schema=public
 ```
 
-Do not commit real API keys. Keep `.env` files out of version control and rotate any key that has been exposed.
+The database URL above is for the local Docker Compose database only. Keep real credentials in `.env`, which is ignored by Git. Never commit API keys or production database credentials.
 
 ## Installation
 
@@ -104,7 +119,7 @@ The server runs at `http://localhost:3000` by default.
 
 ## Docker Services
 
-The included Compose file starts PostgreSQL 17:
+The included Compose file starts PostgreSQL 17 and maps host port `5433` to the container's port `5432`:
 
 ```powershell
 docker compose up -d
@@ -115,7 +130,7 @@ Database settings:
 | Setting | Value |
 |---|---|
 | Container | `ai-content-postgres` |
-| Host port | `5432` |
+| Host port | `5433` |
 | Database | `ai_content_agent` |
 | User | `aiagent` |
 | Password | `localdevpassword` |
@@ -133,9 +148,20 @@ To stop PostgreSQL and delete its persisted data:
 docker compose down -v
 ```
 
-PostgreSQL is currently infrastructure for future application persistence. The API source does not yet connect to it.
+The API connects to this database through Prisma. Set `DATABASE_URL` in `apps/api/.env` to match the local connection details.
 
 For a non-local deployment, replace the Compose credentials and do not expose PostgreSQL directly to the internet.
+
+### Apply Database Migrations
+
+After starting PostgreSQL and configuring `DATABASE_URL`, run these commands from `apps/api`:
+
+```powershell
+npx prisma migrate dev
+npx prisma generate
+```
+
+The schema and initial migration are in `apps/api/prisma`. Run `npx prisma migrate dev --name <migration-name>` when creating a new development migration after changing the schema.
 
 ## API
 
@@ -167,25 +193,19 @@ POST /api/posts/generate
 Content-Type: application/json
 ```
 
-Request body:
+Generation uses a topic created through the topics API. Send its UUID:
 
-| Field | Type | Required | Constraints |
-|---|---|---:|---|
-| `topic` | string | Yes | 3-200 characters after trimming |
-| `audience` | string | No | Maximum 200 characters after trimming |
-
-Default audience:
-
-```text
-Software engineers and tech leads
+```json
+{
+  "topicId": "00000000-0000-4000-8000-000000000000"
+}
 ```
 
 PowerShell example:
 
 ```powershell
 $body = @{
-  topic = "Why effective API error handling improves developer experience"
-  audience = "Backend engineers"
+  topicId = "00000000-0000-4000-8000-000000000000"
 } | ConvertTo-Json
 
 Invoke-RestMethod `
@@ -200,15 +220,17 @@ curl example:
 ```bash
 curl -X POST "http://localhost:3000/api/posts/generate" \
   -H "Content-Type: application/json" \
-  -d '{"topic":"Why effective API error handling improves developer experience","audience":"Backend engineers"}'
+  -d '{"topicId":"00000000-0000-4000-8000-000000000000"}'
 ```
 
-Success response:
+The generated post is stored in PostgreSQL with status `DRAFT`. The successful response has HTTP status `201`:
 
 ```json
 {
   "success": true,
   "data": {
+    "id": "post-uuid",
+    "topicId": "topic-uuid",
     "title": "A concise post title",
     "angle": "A short summary of the main perspective",
     "content": "The generated LinkedIn post",
@@ -216,25 +238,85 @@ Success response:
       "#SoftwareEngineering",
       "#APIs",
       "#DeveloperExperience"
-    ]
+    ],
+    "status": "DRAFT"
   }
 }
 ```
+
+The `data` object also includes database-managed `createdAt` and `updatedAt` timestamps.
+
+### Topics
+
+#### Create a Topic
+
+```http
+POST /api/topics
+Content-Type: application/json
+```
+
+Request body:
+
+```json
+{
+  "name": "Reliable API design",
+  "audience": "Backend engineers",
+  "tone": "Practical and approachable"
+}
+```
+
+`name` and `audience` are required strings (3-200 characters after trimming). `tone` is optional, must be 3-100 characters after trimming when supplied, and defaults to `Professional`.
+
+Success returns HTTP `201` with the created topic in `data`, including its ID, active flag, and timestamps.
+
+#### List Topics
+
+```http
+GET /api/topics
+```
+
+Returns HTTP `200` with topics ordered newest first:
+
+```json
+{
+  "success": true,
+  "data": []
+}
+```
+
+### List Posts
+
+```http
+GET /api/posts
+```
+
+Returns HTTP `200` with posts ordered newest first. Each post includes its topic's `id` and `name`.
+
+### Approve or Reject a Draft
+
+```http
+PATCH /api/posts/{id}/approve
+PATCH /api/posts/{id}/reject
+```
+
+Replace `{id}` with a post UUID. These endpoints only change posts in `DRAFT` state and return HTTP `200` on success. A missing post or a post that is not a draft returns HTTP `409`.
 
 ### HTTP Status Codes
 
 | Status | Meaning |
 |---:|---|
-| `200` | Post generated successfully |
-| `400` | Request body failed Zod validation |
-| `500` | OpenAI or internal post-generation failure |
+| `200` | Read or review action succeeded |
+| `201` | Topic created or post generated |
+| `400` | Request body or route parameter failed validation |
+| `404` | Topic for generation does not exist |
+| `409` | Topic is inactive, or post is missing/not a draft |
+| `500` | Database, OpenAI, or internal operation failed |
 
 Validation error example:
 
 ```json
 {
   "success": false,
-  "message": "Invalid request",
   "errors": []
 }
 ```
@@ -244,7 +326,7 @@ Server error example:
 ```json
 {
   "success": false,
-  "message": "Post generation failed"
+  "message": "Unable to generate post"
 }
 ```
 
@@ -257,6 +339,8 @@ Run these from `apps/api`:
 | `npm run dev` | Start the API in watch mode with `tsx` |
 | `npm run build` | Compile the TypeScript project |
 | `npm start` | Run compiled output from `dist/server.js` |
+| `npx prisma migrate dev` | Apply pending development migrations |
+| `npx prisma generate` | Generate the Prisma client |
 
 Build and run:
 
@@ -269,10 +353,13 @@ npm start
 ## Development
 
 - Keep request schemas in `post.schema.ts`.
-- Keep OpenAI interactions in `post.service.ts`.
+- Keep OpenAI generation and post persistence in `post.service.ts`.
 - Keep Express routes and HTTP error mapping in `post.routes.ts`.
-- Keep provider configuration in `config/openai.ts`.
+- Keep topic creation validation in `topic.schema.ts` and topic routes in `topic.routes.ts`.
+- Keep database models and migrations under `prisma/`.
+- Keep provider and database clients in `config/openai.ts` and `config/prisma.ts`.
 - Use the existing Zod + OpenAI structured-output pattern when adding generated content types.
+- Apply a Prisma migration when changing the database schema.
 - Restart or rerun the API after changing environment variables.
 
 ## Security
@@ -306,6 +393,10 @@ Check Docker status and logs:
 docker compose ps
 docker compose logs postgres
 ```
+
+### Prisma cannot connect to PostgreSQL
+
+Confirm the database container is running, `DATABASE_URL` uses host port `5433`, and migrations have been applied from `apps/api` with `npx prisma migrate dev`.
 
 ### OpenAI returns a generation error
 
