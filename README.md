@@ -6,6 +6,10 @@ AI Content Agent is a TypeScript/Express API that generates structured LinkedIn-
 
 - Create and manage reusable content topics
 - Generate original technical or professional LinkedIn posts from active topics
+- Research topics through OpenAI web search
+- Select a fresh post angle from three candidates
+- Review generated posts against accuracy, depth, clarity, relevance, and originality criteria
+- Revise posts with reviewer feedback for up to two rounds
 - Save generated posts as drafts and approve or reject them
 - Produce structured JSON output with Zod validation
 - Configure the OpenAI model through environment variables
@@ -42,6 +46,15 @@ ai-content-agent/
 |           |   |   |   |-- post.routes.ts
 |           |   |   |   |-- post.schema.ts
 |           |   |   |   `-- post.service.ts
+|           |   |   |-- agents/
+|           |   |   |   |-- agent.routes.ts
+|           |   |   |   |-- research.service.ts
+|           |   |   |   |-- selection.service.ts
+|           |   |   |   |-- selection.schema.ts
+|           |   |   |   |-- revision.service.ts
+|           |   |   |   |-- review.service.ts
+|           |   |   |   |-- review.schema.ts
+|           |   |   |   `-- review-policy.ts
 |           |   |   `-- topics/
 |           |   |       |-- topic.routes.ts
 |           |   |       `-- topic.schema.ts
@@ -61,11 +74,12 @@ ai-content-agent/
 ## How It Works
 
 1. A client creates a topic with its audience and optional writing tone.
-2. The client requests generation using that topic's ID.
-3. The API checks that the topic exists and is active, and loads recent post angles to reduce repetition.
-4. The API sends the topic details to OpenAI and parses the response into the generated post schema.
-5. The API saves the generated post with `DRAFT` status and returns it.
-6. A client can list posts, then approve or reject a draft.
+2. The direct generation workflow checks that the topic exists and is active, loads recent post angles to reduce repetition, sends the topic details to OpenAI, and validates the response with Zod.
+3. The reviewed agent workflow researches the topic, generates a concise research summary, and evaluates three candidate angles before selecting one.
+4. The writer creates a structured LinkedIn post, then the reviewer scores its accuracy, technical depth, clarity, relevance, and originality.
+5. If the review policy fails, the writer revises the post using the issues and suggestions. The workflow allows up to two revisions.
+6. The API returns the generated post, review details, revision count, and whether the final review passed. The reviewed workflow does not persist the returned post as a draft.
+7. The existing post generation endpoint saves a post with `DRAFT` status, which a client can then list, approve, or reject.
 
 ## Prerequisites
 
@@ -246,6 +260,69 @@ The generated post is stored in PostgreSQL with status `DRAFT`. The successful r
 
 The `data` object also includes database-managed `createdAt` and `updatedAt` timestamps.
 
+### Agent Workflows
+
+The agent API exposes research, angle selection, and reviewed post generation.
+
+#### Research a Topic
+
+```http
+POST /api/agents/research
+Content-Type: application/json
+```
+
+Request body:
+
+```json
+{
+  "topic": "Reliable API design"
+}
+```
+
+The endpoint uses OpenAI web search and returns the research summary and raw provider response.
+
+#### Select a Topic Angle
+
+```http
+POST /api/agents/select-angle
+Content-Type: application/json
+```
+
+Request body:
+
+```json
+{
+  "topicId": "00000000-0000-4000-8000-000000000000"
+}
+```
+
+This endpoint verifies the topic, researches it, and returns three candidate angles plus the selected angle. It avoids angles from the topic's 20 most recent posts.
+
+#### Generate a Reviewed Post
+
+```http
+POST /api/agents/generate-reviewed
+Content-Type: application/json
+```
+
+Request body:
+
+```json
+{
+  "topicId": "00000000-0000-4000-8000-000000000000"
+}
+```
+
+The reviewed workflow:
+
+1. Verifies that the topic exists and is active.
+2. Researches the topic and selects an angle.
+3. Writes a structured LinkedIn post.
+4. Reviews the post for accuracy, technical depth, clarity, relevance, and originality.
+5. Rewrites the post with reviewer feedback when necessary, for at most two revisions.
+
+A successful response includes `topic`, `selectedAngle`, `selectionReason`, `post`, `review`, `revisions`, and `reviewPassed`. The returned post is not saved automatically.
+
 ### Topics
 
 #### Create a Topic
@@ -358,6 +435,9 @@ npm start
 - Keep topic creation validation in `topic.schema.ts` and topic routes in `topic.routes.ts`.
 - Keep database models and migrations under `prisma/`.
 - Keep provider and database clients in `config/openai.ts` and `config/prisma.ts`.
+- Keep topic research, angle selection, writing, review, and revision services under `modules/agents/`.
+- Keep agent routes in `agent.routes.ts`; return structured Zod-validated data and HTTP-mapped errors.
+- Keep review pass criteria in `review-policy.ts`; allow no more than two revisions in `revision.service.ts`.
 - Use the existing Zod + OpenAI structured-output pattern when adding generated content types.
 - Apply a Prisma migration when changing the database schema.
 - Restart or rerun the API after changing environment variables.
