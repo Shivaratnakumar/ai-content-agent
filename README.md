@@ -11,10 +11,12 @@ AI Content Agent is a TypeScript/Express API that generates structured LinkedIn-
 - Review generated posts against accuracy, depth, clarity, relevance, and originality criteria
 - Revise posts with reviewer feedback for up to two rounds
 - Save generated posts as drafts and approve or reject them
+- Run the complete agent workflow in one request and persist its execution history
+- Track generation status, research sources, review results, revisions, and failures
 - Produce structured JSON output with Zod validation
 - Configure the OpenAI model through environment variables
 - Return consistent validation and server error responses
-- Persist topics and posts in PostgreSQL with Prisma
+- Persist topics, posts, and generation runs in PostgreSQL with Prisma
 - Provide a health endpoint for service checks
 
 ## Tech Stack
@@ -48,6 +50,7 @@ ai-content-agent/
 |           |   |   |   `-- post.service.ts
 |           |   |   |-- agents/
 |           |   |   |   |-- agent.routes.ts
+|           |   |   |   |-- content-agent.ts
 |           |   |   |   |-- research.service.ts
 |           |   |   |   |-- selection.service.ts
 |           |   |   |   |-- selection.schema.ts
@@ -78,8 +81,9 @@ ai-content-agent/
 3. The reviewed agent workflow researches the topic, generates a concise research summary, and evaluates three candidate angles before selecting one.
 4. The writer creates a structured LinkedIn post, then the reviewer scores its accuracy, technical depth, clarity, relevance, and originality.
 5. If the review policy fails, the writer revises the post using the issues and suggestions. The workflow allows up to two revisions.
-6. The API returns the generated post, review details, revision count, and whether the final review passed. The reviewed workflow does not persist the returned post as a draft.
-7. The existing post generation endpoint saves a post with `DRAFT` status, which a client can then list, approve, or reject.
+6. The orchestrated `/api/agents/run` workflow persists the run, generated draft post, research summary and sources, review result, and revision count in one database transaction.
+7. The API returns the generated post and run metadata. Failed runs are marked `FAILED` and retain an error message for later inspection.
+8. The existing post generation endpoint saves a post with `DRAFT` status, which a client can then list, approve, or reject.
 
 ## Prerequisites
 
@@ -279,7 +283,7 @@ Request body:
 }
 ```
 
-The endpoint uses OpenAI web search and returns the research summary and raw provider response.
+The endpoint uses OpenAI web search and returns the research summary plus deduplicated URL citations with source titles.
 
 #### Select a Topic Angle
 
@@ -322,6 +326,39 @@ The reviewed workflow:
 5. Rewrites the post with reviewer feedback when necessary, for at most two revisions.
 
 A successful response includes `topic`, `selectedAngle`, `selectionReason`, `post`, `review`, `revisions`, and `reviewPassed`. The returned post is not saved automatically.
+
+#### Run the Complete Agent Workflow
+
+```http
+POST /api/agents/run
+Content-Type: application/json
+```
+
+Request body:
+
+```json
+{
+  "topicId": "00000000-0000-4000-8000-000000000000"
+}
+```
+
+This endpoint:
+
+1. Verifies that the topic exists and is active.
+2. Creates a `RUNNING` generation run.
+3. Researches the topic and extracts web-source citations.
+4. Selects an angle and generates and reviews the post.
+5. Atomically saves the draft post and marks the run `COMPLETED`, or marks it `FAILED` with an error message.
+
+A successful response has HTTP status `201` and includes the run ID, status, saved draft post, review pass result, revision count, and research sources.
+
+#### List Generation Runs
+
+```http
+GET /api/agents/runs
+```
+
+Returns the 50 most recent generation runs, newest first. Each run includes the associated topic and post when available, along with status, selected angle, research data, review data, revisions, timestamps, and failures.
 
 ### Topics
 
@@ -383,9 +420,9 @@ Replace `{id}` with a post UUID. These endpoints only change posts in `DRAFT` st
 | Status | Meaning |
 |---:|---|
 | `200` | Read or review action succeeded |
-| `201` | Topic created or post generated |
+| `201` | Topic created, post generated, or agent run completed |
 | `400` | Request body or route parameter failed validation |
-| `404` | Topic for generation does not exist |
+| `404` | Topic for generation or agent execution does not exist |
 | `409` | Topic is inactive, or post is missing/not a draft |
 | `500` | Database, OpenAI, or internal operation failed |
 
@@ -437,6 +474,8 @@ npm start
 - Keep provider and database clients in `config/openai.ts` and `config/prisma.ts`.
 - Keep topic research, angle selection, writing, review, and revision services under `modules/agents/`.
 - Keep agent routes in `agent.routes.ts`; return structured Zod-validated data and HTTP-mapped errors.
+- Keep the end-to-end persisted agent orchestration in `content-agent.ts`.
+- Keep generation run status, research, review, revision, and source data in `GenerationRun`; keep the optional run link in `Post`.
 - Keep review pass criteria in `review-policy.ts`; allow no more than two revisions in `revision.service.ts`.
 - Use the existing Zod + OpenAI structured-output pattern when adding generated content types.
 - Apply a Prisma migration when changing the database schema.

@@ -5,6 +5,7 @@ import { prisma } from "../../config/prisma";
 import { researchTopic } from "./research.service";
 import { selectTopicAngle } from "./selection.service";
 import { generateReviewedPost } from "./revision.service";
+import { runContentAgent } from "./content-agent";
 
 export const agentRouter = Router();
 
@@ -168,6 +169,101 @@ agentRouter.post("/generate-reviewed", async (req, res) => {
     res.status(500).json({
       success: false,
       message: "Unable to generate reviewed post"
+    });
+  }
+});
+
+const RunAgentSchema = z.object({
+  topicId: z.string().uuid()
+});
+
+agentRouter.post("/run", async (req, res) => {
+  const parsed = RunAgentSchema.safeParse(req.body);
+
+  if (!parsed.success) {
+    res.status(400).json({
+      success: false,
+      errors: parsed.error.issues
+    });
+    return;
+  }
+
+  try {
+    const result = await runContentAgent(
+      parsed.data.topicId
+    );
+
+    res.status(201).json({
+      success: true,
+      data: result
+    });
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      error.message === "TOPIC_NOT_FOUND"
+    ) {
+      res.status(404).json({
+        success: false,
+        message: "Topic not found"
+      });
+      return;
+    }
+
+    if (
+      error instanceof Error &&
+      error.message === "TOPIC_INACTIVE"
+    ) {
+      res.status(409).json({
+        success: false,
+        message: "Topic is inactive"
+      });
+      return;
+    }
+
+    console.error("Agent execution failed:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Agent execution failed"
+    });
+  }
+});
+
+agentRouter.get("/runs", async (_req, res) => {
+  try {
+    const runs = await prisma.generationRun.findMany({
+      include: {
+        topic: {
+          select: {
+            id: true,
+            name: true
+          }
+        },
+        post: {
+          select: {
+            id: true,
+            title: true,
+            status: true,
+            reviewPassed: true
+          }
+        }
+      },
+      orderBy: {
+        startedAt: "desc"
+      },
+      take: 50
+    });
+
+    res.json({
+      success: true,
+      data: runs
+    });
+  } catch (error) {
+    console.error("Unable to fetch runs:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Unable to fetch generation runs"
     });
   }
 });

@@ -13,34 +13,74 @@ enum PostStatus {
   REJECTED
 }
 
-model Topic {
-  id        String   @id @default(uuid())
-  name      String
-  audience  String
-  tone      String   @default("Professional")
-  isActive  Boolean  @default(true)
+enum GenerationStatus {
+  RUNNING
+  COMPLETED
+  FAILED
+}
 
-  posts     Post[]
+model Topic {
+  id       String  @id @default(uuid())
+  name     String
+  audience String
+  tone     String  @default("Professional")
+  isActive Boolean @default(true)
+
+  posts          Post[]
+  generationRuns GenerationRun[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 }
 
 model Post {
-  id        String     @id @default(uuid())
-  topicId   String
+  id      String @id @default(uuid())
+  topicId String
 
-  title     String
-  angle     String
-  content   String
-  hashtags  String[]
+  title    String
+  angle    String
+  content  String
+  hashtags String[]
 
-  status    PostStatus @default(DRAFT)
+  status PostStatus @default(DRAFT)
 
-  topic     Topic      @relation(fields: [topicId], references: [id])
+  topic Topic @relation(fields: [topicId], references: [id])
 
-  createdAt DateTime   @default(now())
-  updatedAt DateTime   @updatedAt
+  generationRunId String?        @unique
+  generationRun   GenerationRun? @relation(fields: [generationRunId], references: [id])
+
+  reviewPassed Boolean?
+  reviewResult Json?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 
   @@index([topicId, createdAt])
+}
+
+model GenerationRun {
+  id String @id @default(uuid())
+
+  topicId String
+  topic   Topic  @relation(fields: [topicId], references: [id])
+
+  status GenerationStatus @default(RUNNING)
+
+  selectedAngle String?
+
+  researchSummary String?
+  researchSources Json?
+
+  reviewResult Json?
+
+  revisions Int @default(0)
+
+  errorMessage String?
+
+  startedAt   DateTime  @default(now())
+  completedAt DateTime?
+
+  post Post?
+
+  @@index([topicId, startedAt])
 }
