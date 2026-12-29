@@ -17,6 +17,11 @@ AI Content Agent is a TypeScript/Express API that generates structured LinkedIn-
 - Configure the OpenAI model through environment variables
 - Return consistent validation and server error responses
 - Persist topics, posts, and generation runs in PostgreSQL with Prisma
+- Queue content generation with BullMQ and Redis
+- Process queued jobs in a separate worker
+- Schedule one daily content job per active topic at 09:00 Asia/Kolkata
+- Synchronize schedules when topics become inactive or are deleted
+- Track asynchronous job state, results, and BullMQ schedules through the API
 - Provide a health endpoint for service checks
 
 ## Tech Stack
@@ -27,8 +32,11 @@ AI Content Agent is a TypeScript/Express API that generates structured LinkedIn-
 - **AI SDK:** OpenAI Node SDK
 - **Validation:** Zod
 - **Database access:** Prisma ORM
+- **Job queue:** BullMQ
+- **Queue storage:** Redis 7
 - **Development:** `tsx`
 - **Database service:** PostgreSQL 17 via Docker Compose
+- **Redis service:** Redis 7 via Docker Compose
 
 ## Repository Structure
 
@@ -42,7 +50,13 @@ ai-content-agent/
 |           |-- src/
 |           |   |-- config/
 |           |   |   |-- openai.ts
-|           |   |   `-- prisma.ts
+|           |   |   |-- prisma.ts
+|           |   |   `-- redis.ts
+|           |   |-- jobs/
+|           |   |   |-- content.queue.ts
+|           |   |   |-- content.worker.ts
+|           |   |   |-- content.scheduler.ts
+|           |   |   `-- content-job.routes.ts
 |           |   |-- modules/
 |           |   |   |-- posts/
 |           |   |   |   |-- post.routes.ts
@@ -62,6 +76,8 @@ ai-content-agent/
 |           |   |       |-- topic.routes.ts
 |           |   |       `-- topic.schema.ts
 |           |   |-- app.ts
+|           |   |-- scheduler.ts
+|           |   |-- worker.ts
 |           |   `-- server.ts
 |           |-- .env
 |           |-- .gitignore
@@ -84,6 +100,8 @@ ai-content-agent/
 6. The orchestrated `/api/agents/run` workflow persists the run, generated draft post, research summary and sources, review result, and revision count in one database transaction.
 7. The API returns the generated post and run metadata. Failed runs are marked `FAILED` and retain an error message for later inspection.
 8. The existing post generation endpoint saves a post with `DRAFT` status, which a client can then list, approve, or reject.
+9. A client can enqueue generation asynchronously through `/api/content-jobs`; a BullMQ worker processes one topic at a time and returns the run and draft post IDs.
+10. The scheduler registers or updates a `0 9 * * *` (`09:00`) schedule for every active topic in the `Asia/Kolkata` timezone and removes schedules that are no longer active.
 
 ## Prerequisites
 
@@ -102,6 +120,8 @@ The API and Prisma load environment variables from `apps/api/.env`. Configure:
 | `OPENAI_API_KEY` | Yes | None | OpenAI API credential |
 | `OPENAI_MODEL` | No | `gpt-4o-mini` | OpenAI model used for post generation |
 | `DATABASE_URL` | Yes | None | PostgreSQL connection string |
+| `REDIS_HOST` | No | `127.0.0.1` | Redis host used by the API, worker, and scheduler |
+| `REDIS_PORT` | No | `6379` | Redis port used by BullMQ |
 
 Create or update `apps/api/.env`:
 
@@ -110,6 +130,8 @@ PORT=3000
 OPENAI_API_KEY=your-openai-api-key
 OPENAI_MODEL=gpt-4o-mini
 DATABASE_URL=postgresql://aiagent:localdevpassword@localhost:5433/ai_content_agent?schema=public
+REDIS_HOST=127.0.0.1
+REDIS_PORT=6379
 ```
 
 The database URL above is for the local Docker Compose database only. Keep real credentials in `.env`, which is ignored by Git. Never commit API keys or production database credentials.
@@ -126,6 +148,12 @@ npm install
 
 ## Running Locally
 
+Start PostgreSQL and Redis:
+
+```powershell
+docker compose up -d
+```
+
 Start the API from `apps/api`:
 
 ```powershell
@@ -135,9 +163,25 @@ npm run dev
 
 The server runs at `http://localhost:3000` by default.
 
+Start the BullMQ worker in a second terminal:
+
+```powershell
+cd apps/api
+npm run worker:dev
+```
+
+The worker processes `generate-content` jobs one at a time. Register or resynchronize the topic schedules in a third terminal:
+
+```powershell
+cd apps/api
+npm run scheduler:register
+```
+
+Schedule registration reads active topics from PostgreSQL, adds or updates a daily schedule for each topic, and removes schedules for inactive or deleted topics.
+
 ## Docker Services
 
-The included Compose file starts PostgreSQL 17 and maps host port `5433` to the container's port `5432`:
+The included Compose file starts PostgreSQL 17 and Redis 7:
 
 ```powershell
 docker compose up -d
@@ -154,19 +198,30 @@ Database settings:
 | Password | `localdevpassword` |
 | Persisted volume | `postgres_data` |
 
-Stop the service:
+Stop PostgreSQL and Redis:
 
 ```powershell
 docker compose down
 ```
 
-To stop PostgreSQL and delete its persisted data:
+To stop PostgreSQL and Redis and delete both persisted volumes:
 
 ```powershell
 docker compose down -v
 ```
 
 The API connects to this database through Prisma. Set `DATABASE_URL` in `apps/api/.env` to match the local connection details.
+
+Redis settings:
+
+| Setting | Value |
+|---|---|
+| Container | `ai-content-redis` |
+| Host address | `127.0.0.1` |
+| Host port | `6379` |
+| Persistence | Redis AOF persisted in `redis_data` |
+
+Set `REDIS_HOST=127.0.0.1` and `REDIS_PORT=6379` for the local Compose services.
 
 For a non-local deployment, replace the Compose credentials and do not expose PostgreSQL directly to the internet.
 
@@ -360,6 +415,53 @@ GET /api/agents/runs
 
 Returns the 50 most recent generation runs, newest first. Each run includes the associated topic and post when available, along with status, selected angle, research data, review data, revisions, timestamps, and failures.
 
+### Content Jobs
+
+#### Enqueue a Content Job
+
+```http
+POST /api/content-jobs
+Content-Type: application/json
+```
+
+Request body:
+
+```json
+{
+  "topicId": "00000000-0000-4000-8000-000000000000"
+}
+```
+
+The API verifies that the topic exists and is active, then adds a `generate-content` job to BullMQ. A successful response has HTTP status `202`:
+
+```json
+{
+  "success": true,
+  "data": {
+    "jobId": "123",
+    "topicId": "00000000-0000-4000-8000-000000000000"
+  }
+}
+```
+
+#### Get a Job
+
+```http
+GET /api/content-jobs/{jobId}
+```
+
+Returns the BullMQ job state and, for completed jobs, the run ID, post ID, and review pass result. Failed jobs include `failedReason`.
+
+#### List Daily Schedules
+
+```http
+GET /api/content-jobs/schedules
+```
+
+Returns the registered BullMQ schedulers. BullMQ schedule timestamps are also formatted as `nextRunIST` in the `Asia/Kolkata` timezone.
+
+The local scheduler uses a cron pattern of `0 9 * * *`, with attempts limited to one and completed or failed jobs retained up to 100 entries.
+
 ### Topics
 
 #### Create a Topic
@@ -421,8 +523,9 @@ Replace `{id}` with a post UUID. These endpoints only change posts in `DRAFT` st
 |---:|---|
 | `200` | Read or review action succeeded |
 | `201` | Topic created, post generated, or agent run completed |
+| `202` | Content job accepted for asynchronous processing |
 | `400` | Request body or route parameter failed validation |
-| `404` | Topic for generation or agent execution does not exist |
+| `404` | Topic or asynchronous job does not exist |
 | `409` | Topic is inactive, or post is missing/not a draft |
 | `500` | Database, OpenAI, or internal operation failed |
 
@@ -453,6 +556,10 @@ Run these from `apps/api`:
 | `npm run dev` | Start the API in watch mode with `tsx` |
 | `npm run build` | Compile the TypeScript project |
 | `npm start` | Run compiled output from `dist/server.js` |
+| `npm run worker:dev` | Start the BullMQ content worker in watch mode |
+| `npm run worker:start` | Run the compiled BullMQ content worker |
+| `npm run scheduler:register` | Synchronize daily topic schedules once |
+| `npm run scheduler:start` | Run the compiled scheduler synchronizer |
 | `npx prisma migrate dev` | Apply pending development migrations |
 | `npx prisma generate` | Generate the Prisma client |
 
@@ -467,6 +574,12 @@ npm start
 ## Development
 
 - Keep request schemas in `post.schema.ts`.
+- Keep BullMQ queue and job result types in `jobs/content.queue.ts`.
+- Keep asynchronous post-generation work in `jobs/content.worker.ts`.
+- Keep topic schedule synchronization in `jobs/content.scheduler.ts`.
+- Keep scheduler and worker entry points in `scheduler.ts` and `worker.ts`.
+- Keep Redis connection settings in `config/redis.ts`.
+- Keep HTTP job enqueue/status/schedule routes in `jobs/content-job.routes.ts`.
 - Keep OpenAI generation and post persistence in `post.service.ts`.
 - Keep Express routes and HTTP error mapping in `post.routes.ts`.
 - Keep topic creation validation in `topic.schema.ts` and topic routes in `topic.routes.ts`.
@@ -512,6 +625,18 @@ Check Docker status and logs:
 docker compose ps
 docker compose logs postgres
 ```
+
+### Redis or queued jobs will not start
+
+Confirm Redis is running and listening on the configured host and port:
+
+```powershell
+docker compose ps redis
+docker compose logs redis
+Test-NetConnection -ComputerName 127.0.0.1 -Port 6379
+```
+
+Then verify `REDIS_HOST` and `REDIS_PORT` in `apps/api/.env`. Start the worker from `apps/api` with `npm run worker:dev`, and register schedules with `npm run scheduler:register` after topics have been created or updated.
 
 ### Prisma cannot connect to PostgreSQL
 
