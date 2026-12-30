@@ -82,5 +82,10 @@ model GenerationRun {
 
   post Post?
 
+  jobId          String?
+  triggerType    String?
+  scheduledDate  String?
+  idempotencyKey String? @unique
+
   @@index([topicId, startedAt])
 }

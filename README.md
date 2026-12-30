@@ -22,6 +22,9 @@ AI Content Agent is a TypeScript/Express API that generates structured LinkedIn-
 - Schedule one daily content job per active topic at 09:00 Asia/Kolkata
 - Synchronize schedules when topics become inactive or are deleted
 - Track asynchronous job state, results, and BullMQ schedules through the API
+- Record whether each generation run was triggered manually or by a schedule
+- Prevent duplicate scheduled generation for the same topic and IST date
+- Expose job IDs, trigger metadata, and scheduled dates in generation run history
 - Provide a health endpoint for service checks
 
 ## Tech Stack
@@ -56,7 +59,8 @@ ai-content-agent/
 |           |   |   |-- content.queue.ts
 |           |   |   |-- content.worker.ts
 |           |   |   |-- content.scheduler.ts
-|           |   |   `-- content-job.routes.ts
+|           |   |   |-- content-job.routes.ts
+|           |   |   `-- job-date.ts
 |           |   |-- modules/
 |           |   |   |-- posts/
 |           |   |   |   |-- post.routes.ts
@@ -65,6 +69,7 @@ ai-content-agent/
 |           |   |   |-- agents/
 |           |   |   |   |-- agent.routes.ts
 |           |   |   |   |-- content-agent.ts
+|           |   |   |   |-- agent-execution.types.ts
 |           |   |   |   |-- research.service.ts
 |           |   |   |   |-- selection.service.ts
 |           |   |   |   |-- selection.schema.ts
@@ -102,6 +107,8 @@ ai-content-agent/
 8. The existing post generation endpoint saves a post with `DRAFT` status, which a client can then list, approve, or reject.
 9. A client can enqueue generation asynchronously through `/api/content-jobs`; a BullMQ worker processes one topic at a time and returns the run and draft post IDs.
 10. The scheduler registers or updates a `0 9 * * *` (`09:00`) schedule for every active topic in the `Asia/Kolkata` timezone and removes schedules that are no longer active.
+11. Scheduled BullMQ jobs are converted to an `Asia/Kolkata` date and stored with a topic/date idempotency key.
+12. A completed scheduled run is reused when a duplicate is detected; failed or in-progress duplicates are not allowed to create a second post for the same topic on the same IST date.
 
 ## Prerequisites
 
@@ -170,7 +177,7 @@ cd apps/api
 npm run worker:dev
 ```
 
-The worker processes `generate-content` jobs one at a time. Register or resynchronize the topic schedules in a third terminal:
+The worker processes `generate-content` jobs one at a time, with concurrency set to `1`. It logs job activation, stalls, completions, and failures. Scheduled repeat jobs are classified as `SCHEDULED`; manually queued jobs are classified as `MANUAL`. Register or resynchronize the topic schedules in a third terminal:
 
 ```powershell
 cd apps/api
@@ -235,6 +242,8 @@ npx prisma generate
 ```
 
 The schema and initial migration are in `apps/api/prisma`. Run `npx prisma migrate dev --name <migration-name>` when creating a new development migration after changing the schema.
+
+Generation idempotency uses a unique `GenerationRun.idempotencyKey` value in the format `daily:<topicId>:<YYYY-MM-DD>`. The key is derived from the topic and its date in `Asia/Kolkata`, preventing the scheduled workflow from creating more than one successful post for that topic/date pair.
 
 ## API
 
@@ -413,7 +422,7 @@ A successful response has HTTP status `201` and includes the run ID, status, sav
 GET /api/agents/runs
 ```
 
-Returns the 50 most recent generation runs, newest first. Each run includes the associated topic and post when available, along with status, selected angle, research data, review data, revisions, timestamps, and failures.
+Returns the 50 most recent generation runs, newest first. Each run includes the associated topic and post when available, along with status, selected angle, revisions, timestamps, failures, BullMQ `jobId`, `triggerType`, `scheduledDate`, and `idempotencyKey`. Manual runs have no scheduled-date or idempotency metadata.
 
 ### Content Jobs
 
@@ -577,6 +586,8 @@ npm start
 - Keep BullMQ queue and job result types in `jobs/content.queue.ts`.
 - Keep asynchronous post-generation work in `jobs/content.worker.ts`.
 - Keep topic schedule synchronization in `jobs/content.scheduler.ts`.
+- Keep IST date formatting in `jobs/job-date.ts`.
+- Keep manual/scheduled execution context types in `agent-execution.types.ts`.
 - Keep scheduler and worker entry points in `scheduler.ts` and `worker.ts`.
 - Keep Redis connection settings in `config/redis.ts`.
 - Keep HTTP job enqueue/status/schedule routes in `jobs/content-job.routes.ts`.
@@ -588,7 +599,7 @@ npm start
 - Keep topic research, angle selection, writing, review, and revision services under `modules/agents/`.
 - Keep agent routes in `agent.routes.ts`; return structured Zod-validated data and HTTP-mapped errors.
 - Keep the end-to-end persisted agent orchestration in `content-agent.ts`.
-- Keep generation run status, research, review, revision, and source data in `GenerationRun`; keep the optional run link in `Post`.
+- Keep generation run status, research, review, revision, source, job, trigger, scheduled-date, and idempotency data in `GenerationRun`; keep the optional run link in `Post`.
 - Keep review pass criteria in `review-policy.ts`; allow no more than two revisions in `revision.service.ts`.
 - Use the existing Zod + OpenAI structured-output pattern when adding generated content types.
 - Apply a Prisma migration when changing the database schema.

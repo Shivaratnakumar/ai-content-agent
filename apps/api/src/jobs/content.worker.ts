@@ -9,6 +9,7 @@ import {
 import { workerRedisOptions } from "../config/redis";
 
 import { runContentAgent } from "../modules/agents/content-agent";
+import { getISTDate } from "./job-date";
 
 export function createContentWorker() {
   const worker = new Worker<
@@ -19,9 +20,28 @@ export function createContentWorker() {
 
     async job => {
       console.log(`Processing job: ${job.id}`);
+      const jobId = String(job.id);
+
+      const isScheduled = jobId.startsWith("repeat:");
+
+      const scheduledDate = getISTDate(
+        isScheduled
+          ? new Date(Number(jobId.split(":").at(-1)))
+          : new Date()
+      );
 
       const result = await runContentAgent(
-        job.data.topicId
+        job.data.topicId,
+        {
+          jobId,
+          triggerType: isScheduled
+            ? "SCHEDULED"
+            : "MANUAL",
+          scheduledDate,
+          idempotencyKey: isScheduled
+            ? `daily:${job.data.topicId}:${scheduledDate}`
+            : undefined
+        }
       );
 
       return {
@@ -49,6 +69,22 @@ export function createContentWorker() {
 
   worker.on("error", error => {
     console.error("Worker error:", error);
+  });
+
+  worker.on("active", job => {
+    console.log("[JOB ACTIVE]", {
+      jobId: job.id,
+      actualStart: new Date().toISOString(),
+      scheduledTimestamp: job.timestamp,
+      delay: job.delay
+    });
+  });
+
+  worker.on("stalled", jobId => {
+    console.warn("[JOB STALLED]", {
+      jobId,
+      detectedAt: new Date().toISOString()
+    });
   });
 
   return worker;

@@ -1,5 +1,6 @@
 import { Router } from "express";
 import { z } from "zod";
+
 import { prisma } from "../../config/prisma";
 
 import { researchTopic } from "./research.service";
@@ -9,9 +10,22 @@ import { runContentAgent } from "./content-agent";
 
 export const agentRouter = Router();
 
+// --------------------------------------------------
+// Request validation schemas
+// --------------------------------------------------
+
 const ResearchRequestSchema = z.object({
   topic: z.string().trim().min(3).max(200)
 });
+
+const TopicIdSchema = z.object({
+  topicId: z.string().uuid()
+});
+
+// --------------------------------------------------
+// 1. Research a topic
+// POST /api/agents/research
+// --------------------------------------------------
 
 agentRouter.post("/research", async (req, res) => {
   const parsed = ResearchRequestSchema.safeParse(req.body);
@@ -19,20 +33,23 @@ agentRouter.post("/research", async (req, res) => {
   if (!parsed.success) {
     res.status(400).json({
       success: false,
+      message: "Invalid research request",
       errors: parsed.error.issues
     });
     return;
   }
 
   try {
-    const result = await researchTopic(parsed.data.topic);
+    const research = await researchTopic(
+      parsed.data.topic
+    );
 
-    res.json({
+    res.status(200).json({
       success: true,
-      data: result
+      data: research
     });
   } catch (error) {
-    console.error("Research failed:", error);
+    console.error("[AGENT] Research failed:", error);
 
     res.status(500).json({
       success: false,
@@ -41,18 +58,18 @@ agentRouter.post("/research", async (req, res) => {
   }
 });
 
-const SelectionRequestSchema = z.object({
-  topicId: z.string().uuid()
-});
+// --------------------------------------------------
+// 2. Research and select a topic angle
+// POST /api/agents/select-angle
+// --------------------------------------------------
 
 agentRouter.post("/select-angle", async (req, res) => {
-  const parsed = SelectionRequestSchema.safeParse(
-    req.body
-  );
+  const parsed = TopicIdSchema.safeParse(req.body);
 
   if (!parsed.success) {
     res.status(400).json({
       success: false,
+      message: "Invalid topic ID",
       errors: parsed.error.issues
     });
     return;
@@ -73,6 +90,14 @@ agentRouter.post("/select-angle", async (req, res) => {
       return;
     }
 
+    if (!topic.isActive) {
+      res.status(409).json({
+        success: false,
+        message: "Topic is inactive"
+      });
+      return;
+    }
+
     const research = await researchTopic(topic.name);
 
     const selection = await selectTopicAngle(
@@ -80,16 +105,17 @@ agentRouter.post("/select-angle", async (req, res) => {
       research.summary
     );
 
-    res.json({
+    res.status(200).json({
       success: true,
       data: {
         topic: topic.name,
         researchSummary: research.summary,
+        sources: research.sources,
         selection
       }
     });
   } catch (error) {
-    console.error("Angle selection failed:", error);
+    console.error("[AGENT] Angle selection failed:", error);
 
     res.status(500).json({
       success: false,
@@ -98,16 +124,18 @@ agentRouter.post("/select-angle", async (req, res) => {
   }
 });
 
-const ReviewWorkflowSchema = z.object({
-  topicId: z.string().uuid()
-});
+// --------------------------------------------------
+// 3. Generate, review and revise a post
+// POST /api/agents/generate-reviewed
+// --------------------------------------------------
 
 agentRouter.post("/generate-reviewed", async (req, res) => {
-  const parsed = ReviewWorkflowSchema.safeParse(req.body);
+  const parsed = TopicIdSchema.safeParse(req.body);
 
   if (!parsed.success) {
     res.status(400).json({
       success: false,
+      message: "Invalid topic ID",
       errors: parsed.error.issues
     });
     return;
@@ -151,12 +179,13 @@ agentRouter.post("/generate-reviewed", async (req, res) => {
       researchSummary: research.summary
     });
 
-    res.json({
+    res.status(200).json({
       success: true,
       data: {
         topic: topic.name,
         selectedAngle: selection.selectedAngle,
         selectionReason: selection.selectionReason,
+        sources: research.sources,
         post: result.post,
         review: result.review,
         revisions: result.revisions,
@@ -164,7 +193,7 @@ agentRouter.post("/generate-reviewed", async (req, res) => {
       }
     });
   } catch (error) {
-    console.error("Reviewed generation failed:", error);
+    console.error("[AGENT] Reviewed generation failed:", error);
 
     res.status(500).json({
       success: false,
@@ -173,16 +202,18 @@ agentRouter.post("/generate-reviewed", async (req, res) => {
   }
 });
 
-const RunAgentSchema = z.object({
-  topicId: z.string().uuid()
-});
+// --------------------------------------------------
+// 4. Execute complete AI agent workflow
+// POST /api/agents/run
+// --------------------------------------------------
 
 agentRouter.post("/run", async (req, res) => {
-  const parsed = RunAgentSchema.safeParse(req.body);
+  const parsed = TopicIdSchema.safeParse(req.body);
 
   if (!parsed.success) {
     res.status(400).json({
       success: false,
+      message: "Invalid topic ID",
       errors: parsed.error.issues
     });
     return;
@@ -220,7 +251,7 @@ agentRouter.post("/run", async (req, res) => {
       return;
     }
 
-    console.error("Agent execution failed:", error);
+    console.error("[AGENT] Execution failed:", error);
 
     res.status(500).json({
       success: false,
@@ -229,16 +260,38 @@ agentRouter.post("/run", async (req, res) => {
   }
 });
 
+// --------------------------------------------------
+// 5. Retrieve execution history
+// GET /api/agents/runs
+// --------------------------------------------------
+
 agentRouter.get("/runs", async (_req, res) => {
   try {
     const runs = await prisma.generationRun.findMany({
-      include: {
+      select: {
+        id: true,
+        topicId: true,
+
+        jobId: true,
+        triggerType: true,
+        scheduledDate: true,
+        idempotencyKey: true,
+
+        status: true,
+        selectedAngle: true,
+        revisions: true,
+        errorMessage: true,
+
+        startedAt: true,
+        completedAt: true,
+
         topic: {
           select: {
             id: true,
             name: true
           }
         },
+
         post: {
           select: {
             id: true,
@@ -248,18 +301,23 @@ agentRouter.get("/runs", async (_req, res) => {
           }
         }
       },
+
       orderBy: {
         startedAt: "desc"
       },
+
       take: 50
     });
 
-    res.json({
+    res.status(200).json({
       success: true,
       data: runs
     });
   } catch (error) {
-    console.error("Unable to fetch runs:", error);
+    console.error(
+      "[AGENT] Unable to fetch generation runs:",
+      error
+    );
 
     res.status(500).json({
       success: false,

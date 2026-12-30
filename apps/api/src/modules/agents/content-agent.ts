@@ -1,12 +1,23 @@
 import { Prisma } from "@prisma/client";
 
 import { prisma } from "../../config/prisma";
+
 import { researchTopic } from "./research.service";
 import { selectTopicAngle } from "./selection.service";
 import { generateReviewedPost } from "./revision.service";
 
-export async function runContentAgent(topicId: string) {
-  // 1. Validate topic
+import type {
+  AgentExecutionContext
+} from "./agent-execution.types";
+
+export async function runContentAgent(
+  topicId: string,
+  context: AgentExecutionContext = {
+    triggerType: "MANUAL"
+  }
+) {
+  // STEP 1: Validate topic
+
   const topic = await prisma.topic.findUnique({
     where: { id: topicId }
   });
@@ -19,25 +30,120 @@ export async function runContentAgent(topicId: string) {
     throw new Error("TOPIC_INACTIVE");
   }
 
-  // 2. Create generation run
-  const run = await prisma.generationRun.create({
-    data: {
-      topicId,
-      status: "RUNNING"
+  // STEP 2: Validate scheduled execution context
+
+  if (context.triggerType === "SCHEDULED") {
+    if (
+      !context.jobId ||
+      !context.scheduledDate ||
+      !context.idempotencyKey
+    ) {
+      throw new Error(
+        "INVALID_SCHEDULED_EXECUTION_CONTEXT"
+      );
     }
-  });
+  }
+
+  // STEP 3: Reserve generation run
+
+  let run;
 
   try {
-    // 3. Research topic
+    run = await prisma.generationRun.create({
+      data: {
+        topicId,
+        status: "RUNNING",
+
+        jobId: context.jobId,
+        triggerType: context.triggerType,
+        scheduledDate: context.scheduledDate,
+        idempotencyKey: context.idempotencyKey
+      }
+    });
+
+    console.log("[AGENT] Generation run created", {
+      runId: run.id,
+      jobId: context.jobId,
+      triggerType: context.triggerType
+    });
+
+  } catch (error) {
+
+    // STEP 4: Handle duplicate scheduled generation
+
+    if (
+      error instanceof Prisma.PrismaClientKnownRequestError &&
+      error.code === "P2002" &&
+      context.idempotencyKey
+    ) {
+      const existing =
+        await prisma.generationRun.findUnique({
+          where: {
+            idempotencyKey: context.idempotencyKey
+          },
+          include: {
+            post: true
+          }
+        });
+
+      // Already generated successfully
+      if (
+        existing?.status === "COMPLETED" &&
+        existing.post
+      ) {
+        console.log(
+          "[AGENT] Reusing existing generation",
+          {
+            runId: existing.id,
+            postId: existing.post.id
+          }
+        );
+
+        return {
+          runId: existing.id,
+          status: "COMPLETED" as const,
+          post: existing.post,
+          reviewPassed:
+            existing.post.reviewPassed ?? false,
+          revisions: existing.revisions,
+          sources: []
+        };
+      }
+
+      // Existing run is RUNNING or FAILED
+      throw new Error(
+        "DAILY_GENERATION_ALREADY_IN_PROGRESS_OR_FAILED"
+      );
+    }
+
+    throw error;
+  }
+
+  // STEP 5: Execute the AI workflow
+
+  try {
+
+    // 5.1 Research
+
+    console.log("[AGENT] Research started");
+
     const research = await researchTopic(topic.name);
 
-    // 4. Select angle using research and post history
+    console.log("[AGENT] Research completed");
+
+    // 5.2 Select angle
+
     const selection = await selectTopicAngle(
       topicId,
       research.summary
     );
 
-    // 5. Generate and review content
+    console.log("[AGENT] Selected angle", {
+      angle: selection.selectedAngle
+    });
+
+    // 5.3 Generate and review
+
     const result = await generateReviewedPost({
       topic: topic.name,
       audience: topic.audience,
@@ -46,17 +152,23 @@ export async function runContentAgent(topicId: string) {
       researchSummary: research.summary
     });
 
-    // 6. Convert research sources into Prisma-compatible JSON
+    console.log("[AGENT] Review completed", {
+      reviewPassed: result.reviewPassed,
+      revisions: result.revisions
+    });
+
+    // STEP 6: Convert data for Prisma JSON fields
+
     const sourcesJson: Prisma.InputJsonValue =
       research.sources.map(source => ({
         title: source.title,
         url: source.url
       }));
 
-    // 7. Convert review result into Prisma-compatible JSON
     const reviewJson: Prisma.InputJsonValue = {
       accuracyScore: result.review.accuracyScore,
-      technicalDepthScore: result.review.technicalDepthScore,
+      technicalDepthScore:
+        result.review.technicalDepthScore,
       clarityScore: result.review.clarityScore,
       relevanceScore: result.review.relevanceScore,
       originalityScore: result.review.originalityScore,
@@ -65,42 +177,58 @@ export async function runContentAgent(topicId: string) {
       suggestions: result.review.suggestions
     };
 
-    // 8. Save post and complete generation run atomically
-    const savedPost = await prisma.$transaction(async tx => {
-      const post = await tx.post.create({
-        data: {
-          topicId,
-          generationRunId: run.id,
+    // STEP 7: Persist post and complete run atomically
 
-          title: result.post.title,
-          angle: selection.selectedAngle,
-          content: result.post.content,
-          hashtags: result.post.hashtags,
+    const savedPost = await prisma.$transaction(
+      async tx => {
 
-          status: "DRAFT",
+        const post = await tx.post.create({
+          data: {
+            topicId,
+            generationRunId: run.id,
 
-          reviewPassed: result.reviewPassed,
-          reviewResult: reviewJson
-        }
-      });
+            title: result.post.title,
+            angle: selection.selectedAngle,
+            content: result.post.content,
+            hashtags: result.post.hashtags,
 
-      await tx.generationRun.update({
-        where: { id: run.id },
-        data: {
-          status: "COMPLETED",
-          selectedAngle: selection.selectedAngle,
-          researchSummary: research.summary,
-          researchSources: sourcesJson,
-          reviewResult: reviewJson,
-          revisions: result.revisions,
-          completedAt: new Date()
-        }
-      });
+            status: "DRAFT",
 
-      return post;
+            reviewPassed: result.reviewPassed,
+            reviewResult: reviewJson
+          }
+        });
+
+        await tx.generationRun.update({
+          where: {
+            id: run.id
+          },
+          data: {
+            status: "COMPLETED",
+
+            selectedAngle: selection.selectedAngle,
+
+            researchSummary: research.summary,
+            researchSources: sourcesJson,
+
+            reviewResult: reviewJson,
+            revisions: result.revisions,
+
+            completedAt: new Date()
+          }
+        });
+
+        return post;
+      }
+    );
+
+    console.log("[AGENT] Post saved", {
+      runId: run.id,
+      postId: savedPost.id
     });
 
-    // 9. Return execution result
+    // STEP 8: Return successful result
+
     return {
       runId: run.id,
       status: "COMPLETED" as const,
@@ -109,16 +237,26 @@ export async function runContentAgent(topicId: string) {
       revisions: result.revisions,
       sources: research.sources
     };
+
   } catch (error) {
-    // 10. Record failure
+
+    // STEP 9: Record failure
+
     const errorMessage =
       error instanceof Error
         ? error.message
         : "Unknown generation error";
 
+    console.error("[AGENT] Generation failed", {
+      runId: run.id,
+      errorMessage
+    });
+
     try {
       await prisma.generationRun.update({
-        where: { id: run.id },
+        where: {
+          id: run.id
+        },
         data: {
           status: "FAILED",
           errorMessage,
@@ -127,12 +265,11 @@ export async function runContentAgent(topicId: string) {
       });
     } catch (trackingError) {
       console.error(
-        "Unable to record generation failure:",
+        "[AGENT] Failed to update run status",
         trackingError
       );
     }
 
-    // Preserve the original error
     throw error;
   }
 }
