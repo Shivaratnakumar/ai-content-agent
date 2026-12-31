@@ -25,6 +25,10 @@ AI Content Agent is a TypeScript/Express API that generates structured LinkedIn-
 - Record whether each generation run was triggered manually or by a schedule
 - Prevent duplicate scheduled generation for the same topic and IST date
 - Expose job IDs, trigger metadata, and scheduled dates in generation run history
+- Reserve generation attempts in PostgreSQL for concurrent workers
+- Retry failed scheduled runs without creating a duplicate run or post
+- Track generation attempt count and last attempt time
+- Reuse completed scheduled runs when duplicate or replayed jobs arrive
 - Provide a health endpoint for service checks
 
 ## Tech Stack
@@ -61,6 +65,10 @@ ai-content-agent/
 |           |   |   |-- content.scheduler.ts
 |           |   |   |-- content-job.routes.ts
 |           |   |   `-- job-date.ts
+|           |   |-- scripts/
+|           |   |   |-- test-failed-retry.ts
+|           |   |   |-- test-completed-reuse.ts
+|           |   |   `-- test-concurrent-reservation.ts
 |           |   |-- modules/
 |           |   |   |-- posts/
 |           |   |   |   |-- post.routes.ts
@@ -109,6 +117,9 @@ ai-content-agent/
 10. The scheduler registers or updates a `0 9 * * *` (`09:00`) schedule for every active topic in the `Asia/Kolkata` timezone and removes schedules that are no longer active.
 11. Scheduled BullMQ jobs are converted to an `Asia/Kolkata` date and stored with a topic/date idempotency key.
 12. A completed scheduled run is reused when a duplicate is detected; failed or in-progress duplicates are not allowed to create a second post for the same topic on the same IST date.
+13. PostgreSQL atomically reserves scheduled generation. Concurrent workers can only have one `EXECUTE` owner; all other attempts receive `IN_PROGRESS`.
+14. A scheduled run in `FAILED` state can reclaim the same run with an incremented `attemptCount`. Completed runs are reused without calling OpenAI again.
+15. Completion and failure updates are version-checked with `attemptCount`, preventing an old worker attempt from overwriting a newer reservation.
 
 ## Prerequisites
 
@@ -244,6 +255,8 @@ npx prisma generate
 The schema and initial migration are in `apps/api/prisma`. Run `npx prisma migrate dev --name <migration-name>` when creating a new development migration after changing the schema.
 
 Generation idempotency uses a unique `GenerationRun.idempotencyKey` value in the format `daily:<topicId>:<YYYY-MM-DD>`. The key is derived from the topic and its date in `Asia/Kolkata`, preventing the scheduled workflow from creating more than one successful post for that topic/date pair.
+
+Scheduled generation also has database-backed attempt tracking. `attemptCount` starts at `1`, increments when a `FAILED` scheduled run is reclaimed, and `lastAttemptAt` records the latest reservation time. Final completion and failure writes include the run ID, `RUNNING` status, and attempt version to prevent stale workers from changing ownership.
 
 ## API
 
@@ -422,7 +435,7 @@ A successful response has HTTP status `201` and includes the run ID, status, sav
 GET /api/agents/runs
 ```
 
-Returns the 50 most recent generation runs, newest first. Each run includes the associated topic and post when available, along with status, selected angle, revisions, timestamps, failures, BullMQ `jobId`, `triggerType`, `scheduledDate`, and `idempotencyKey`. Manual runs have no scheduled-date or idempotency metadata.
+Returns the 50 most recent generation runs, newest first. Each run includes the associated topic and post when available, along with status, selected angle, revisions, timestamps, failures, BullMQ `jobId`, `triggerType`, `scheduledDate`, `idempotencyKey`, `attemptCount`, and `lastAttemptAt`. Manual runs have no scheduled-date or idempotency metadata.
 
 ### Content Jobs
 
@@ -556,6 +569,34 @@ Server error example:
 }
 ```
 
+## Reservation and Recovery Testing
+
+The API includes opt-in TypeScript scripts for validating database-backed generation reservations. Run them from `apps/api` against a configured development database:
+
+```powershell
+npx tsx src/scripts/test-completed-reuse.ts
+npx tsx src/scripts/test-concurrent-reservation.ts
+```
+
+`test-completed-reuse.ts` verifies that replaying the exact context of a completed scheduled run returns the original run and post without incrementing `attemptCount`.
+
+`test-concurrent-reservation.ts` uses a unique synthetic idempotency key and verifies that simultaneous reservations produce one `EXECUTE`, one `IN_PROGRESS`, one generation run, and `attemptCount = 1`.
+
+`test-failed-retry.ts` targets a specific existing `FAILED` scheduled run and is not safe to rerun after that run becomes `COMPLETED`:
+
+```powershell
+npx tsx src/scripts/test-failed-retry.ts
+```
+
+These scripts make real database calls and can make real OpenAI calls through the retry workflow. Use a development database and do not use them against production data.
+
+Current prototype limitations:
+
+- BullMQ remains configured with `attempts: 1`; automatic queue retries are not enabled.
+- Abandoned `RUNNING` records are not automatically reclaimed.
+- Concurrent reservation tests do not yet prove stale-worker or Redis-lock-loss recovery.
+- There is no heartbeat or lease-based takeover for crashed workers.
+
 ## npm Scripts
 
 Run these from `apps/api`:
@@ -588,6 +629,8 @@ npm start
 - Keep topic schedule synchronization in `jobs/content.scheduler.ts`.
 - Keep IST date formatting in `jobs/job-date.ts`.
 - Keep manual/scheduled execution context types in `agent-execution.types.ts`.
+- Keep database reservation and retry decisions in `generation-reservation.service.ts`.
+- Keep local reservation/retry verification scripts in `src/scripts/`.
 - Keep scheduler and worker entry points in `scheduler.ts` and `worker.ts`.
 - Keep Redis connection settings in `config/redis.ts`.
 - Keep HTTP job enqueue/status/schedule routes in `jobs/content-job.routes.ts`.

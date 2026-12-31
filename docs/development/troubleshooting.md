@@ -29,3 +29,25 @@ Database uses UTC session timezone and `timestamp without time zone`; show IST e
 
 ## Scheduled run failed with Connection error
 Inspect agent stage logs and dependency-specific errors; the generic message alone cannot identify the failing service.
+
+
+## Scheduled research fails with Connection error
+Inspect `GenerationRun.errorMessage` and agent stage logs. An error during research does not identify the precise network cause. Keep error metadata without exposing credentials.
+
+## Failed scheduled run does not retry
+BullMQ currently uses `attempts: 1`. Application-level retry is available through reusing the exact scheduled context for an existing FAILED run. Do not increase queue attempts until worker ownership handling is tested.
+
+## Generation already in progress
+Another attempt owns the same daily idempotency key. Do not force a second run. Inspect status, attemptCount, job ID and worker health.
+
+## Prisma client missing attemptCount
+Stop API/worker on Windows; check schema and migration, run `npx prisma generate`, restart TS server, then build.
+
+## Missing BullMQ lock
+Investigate event-loop stalls, Redis connectivity, eviction policy and worker availability. A completed queue state does not prove exactly-once execution.
+
+## Timestamp mismatch
+Distinguish scheduled due time (IST) from actual worker start and PostgreSQL timestamps. Use explicit timezone conversions; do not infer delays from database dates without checking job ID and logs.
+
+## Docker and Prisma setup
+Check PostgreSQL host port (commonly 5433 in this project) versus local Windows PostgreSQL, Redis port 6379, and the correct `.env`. Never delete Docker volumes to fix a connection error.

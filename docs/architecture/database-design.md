@@ -3,7 +3,7 @@
 ```mermaid
 erDiagram
   Topic ||--o{ Post : has
-  Topic ||--o{ GenerationRun : schedules
+  Topic ||--o{ GenerationRun : executes
   GenerationRun o|--o| Post : produces
   Topic {
     string id PK
@@ -30,6 +30,8 @@ erDiagram
     string scheduledDate
     string idempotencyKey UK
     string status
+    int attemptCount
+    datetime lastAttemptAt
     datetime startedAt
     datetime completedAt
   }
@@ -43,4 +45,12 @@ erDiagram
 - Research sources and review results are JSON fields.
 - Prisma `DateTime` currently maps to PostgreSQL timestamp without time zone. Interpret stored times consistently; use explicit timezone conversion when displaying IST.
 
-The Prisma schema in `apps/api/prisma/schema.prisma` is authoritative if documentation drifts.
+## Retry-related fields
+- `idempotencyKey String? @unique`: one logical scheduled generation per topic/IST date; manual generations omit it.
+- `attemptCount Int @default(0)`: incremented when a failed run is claimed for retry. Existing historical rows may have zero.
+- `lastAttemptAt DateTime?`: most recent reservation attempt time.
+- `Post.generationRunId String? @unique`: prevents more than one post linked to the same generation run.
+
+The `GenerationRun` status transitions are RUNNING, FAILED, COMPLETED. The database is authoritative for idempotency, not the BullMQ job ID alone.
+
+The checked-in Prisma schema is authoritative if this document differs from code.
