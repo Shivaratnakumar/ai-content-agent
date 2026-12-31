@@ -87,5 +87,8 @@ model GenerationRun {
   scheduledDate  String?
   idempotencyKey String? @unique
 
+  attemptCount Int @default(0)
+  lastAttemptAt DateTime?
+
   @@index([topicId, startedAt])
 }
