@@ -72,7 +72,10 @@ contentJobRouter.get("/schedules", async (_req, res) => {
       await contentQueue.getJobSchedulers();
 
     const result = schedules.map(scheduler => ({
-      ...scheduler,
+      schedulerKey: scheduler.key,
+      name: scheduler.name,
+      pattern: scheduler.pattern,
+      timezone: scheduler.tz,
 
       nextRunIST:
         scheduler.next !== undefined
@@ -84,7 +87,10 @@ contentJobRouter.get("/schedules", async (_req, res) => {
                 timeStyle: "medium"
               }
             )
-          : null
+          : null,
+
+      attempts: scheduler.template?.opts?.attempts,
+      backoff: scheduler.template?.opts?.backoff
     }));
 
     res.json({
@@ -93,7 +99,7 @@ contentJobRouter.get("/schedules", async (_req, res) => {
     });
   } catch (error) {
     console.error(
-      "Unable to fetch schedules:",
+      "[SCHEDULER] Unable to fetch schedules:",
       error
     );
 

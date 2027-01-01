@@ -6,6 +6,18 @@ const TIMEZONE = "Asia/Kolkata";
 
 const SCHEDULER_PREFIX = "daily-content-";
 
+const SCHEDULED_JOB_OPTIONS = {
+  attempts: 3,
+
+  backoff: {
+    type: "exponential" as const,
+    delay: 30_000
+  },
+
+  removeOnComplete: 100,
+  removeOnFail: 100
+};
+
 export async function registerDailySchedules() {
   // 1. Retrieve active topics
   const activeTopics = await prisma.topic.findMany({
@@ -18,77 +30,69 @@ export async function registerDailySchedules() {
     }
   });
 
-  // 2. Build expected scheduler IDs
-  const activeSchedulerIds = new Set(
+  // 2. Build expected scheduler identifiers
+  const activeSchedulerKeys = new Set(
     activeTopics.map(
       topic => `${SCHEDULER_PREFIX}${topic.id}`
     )
   );
 
-  // 3. Retrieve existing BullMQ schedulers
+  // 3. Retrieve existing schedulers
   const existingSchedulers =
     await contentQueue.getJobSchedulers();
 
-  // 4. Remove schedules for inactive/deleted topics
+  // 4. Remove schedulers for inactive/deleted topics
   for (const scheduler of existingSchedulers) {
-    const schedulerId = scheduler.id;
+    const schedulerKey = scheduler.key;
 
-    // Skip entries without a valid scheduler ID
-    if (typeof schedulerId !== "string") {
-        console.warn(
-        "Skipping scheduler with missing ID:",
-            scheduler
-            );
-            continue;
-        }
-
-        const isContentScheduler =
-        schedulerId.startsWith(SCHEDULER_PREFIX);
-
-        const isActive =
-        activeSchedulerIds.has(schedulerId);
-
-        if (isContentScheduler && !isActive) {
-            await contentQueue.removeJobScheduler(
-            schedulerId
-            );
-
-            console.log(
-                `Removed inactive scheduler: ${schedulerId}`
-                );
-        }
+    if (!schedulerKey.startsWith(SCHEDULER_PREFIX)) {
+      continue;
     }
 
-  // 5. Register or update schedules for active topics
+    if (!activeSchedulerKeys.has(schedulerKey)) {
+      await contentQueue.removeJobScheduler(
+        schedulerKey
+      );
+
+      console.log(
+        `[SCHEDULER] Removed inactive schedule: ${schedulerKey}`
+      );
+    }
+  }
+
+  // 5. Create or update schedules for active topics
   for (const topic of activeTopics) {
-    const schedulerId =
+    const schedulerKey =
       `${SCHEDULER_PREFIX}${topic.id}`;
 
     await contentQueue.upsertJobScheduler(
-      schedulerId,
+      schedulerKey,
       {
         pattern: DAILY_CRON,
         tz: TIMEZONE
       },
       {
         name: "generate-content",
+
         data: {
           topicId: topic.id
         },
-        opts: {
-          attempts: 1,
-          removeOnComplete: 100,
-          removeOnFail: 100
-        }
+
+        opts: SCHEDULED_JOB_OPTIONS
       }
     );
 
-    console.log(
-      `Registered daily schedule for: ${topic.name}`
-    );
+    console.log("[SCHEDULER] Registered", {
+      topic: topic.name,
+      schedulerKey,
+      pattern: DAILY_CRON,
+      timezone: TIMEZONE,
+      attempts: SCHEDULED_JOB_OPTIONS.attempts,
+      backoff: SCHEDULED_JOB_OPTIONS.backoff
+    });
   }
 
-  console.log(
-    `Schedule synchronization completed. Active topics: ${activeTopics.length}`
-  );
+  console.log("[SCHEDULER] Synchronization completed", {
+    activeTopics: activeTopics.length
+  });
 }

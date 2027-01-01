@@ -11,11 +11,18 @@ import type {
   AgentExecutionContext
 } from "./agent-execution.types";
 
+import {
+  startGenerationHeartbeat
+} from "./generation-lease.service";
+
 export async function runContentAgent(
   topicId: string,
   context: AgentExecutionContext = {
     triggerType: "MANUAL"
-  }
+  },
+  dependencies: {
+    researchTopic?: typeof researchTopic;
+  } = {}
 ) {
   // --------------------------------------------------
   // STEP 1: Validate topic
@@ -114,6 +121,19 @@ export async function runContentAgent(
 
   const attemptVersion = run.attemptCount;
 
+  if (
+    run.status !== "RUNNING" ||
+    !run.leaseExpiresAt ||
+    run.leaseExpiresAt <= new Date()
+  ) {
+    throw new Error("GENERATION_LEASE_NOT_ACTIVE");
+  }
+
+  const heartbeat = startGenerationHeartbeat(
+    run.id,
+    attemptVersion
+  );
+
   console.log("[AGENT] Generation started", {
     runId: run.id,
     topicId,
@@ -132,7 +152,9 @@ export async function runContentAgent(
       runId: run.id
     });
 
-    const research = await researchTopic(topic.name);
+    const research = await (
+      dependencies.researchTopic ?? researchTopic
+    )(topic.name);
 
     console.log("[AGENT] Research completed", {
       runId: run.id,
@@ -204,7 +226,10 @@ export async function runContentAgent(
           where: {
             id: run.id,
             status: "RUNNING",
-            attemptCount: attemptVersion
+            attemptCount: attemptVersion,
+            leaseExpiresAt: {
+              gt: new Date()
+            }
           },
           data: {
             status: "COMPLETED",
@@ -214,7 +239,8 @@ export async function runContentAgent(
             reviewResult: reviewJson,
             revisions: result.revisions,
             errorMessage: null,
-            completedAt: new Date()
+            completedAt: new Date(),
+            leaseExpiresAt: null
           }
         });
 
@@ -285,12 +311,16 @@ export async function runContentAgent(
         where: {
           id: run.id,
           status: "RUNNING",
-          attemptCount: attemptVersion
+          attemptCount: attemptVersion,
+          leaseExpiresAt: {
+            gt: new Date()
+          }
         },
         data: {
           status: "FAILED",
           errorMessage,
-          completedAt: new Date()
+          completedAt: new Date(),
+          leaseExpiresAt: null
         }
       });
 
@@ -312,5 +342,13 @@ export async function runContentAgent(
     }
 
     throw error;
+  }
+  finally {
+    await heartbeat.stop();
+
+    console.log("[LEASE] Heartbeat stopped", {
+      runId: run.id,
+      attemptVersion
+    });
   }
 }

@@ -89,6 +89,8 @@ model GenerationRun {
 
   attemptCount Int @default(0)
   lastAttemptAt DateTime?
+  
+  leaseExpiresAt DateTime?
 
   @@index([topicId, startedAt])
 }
