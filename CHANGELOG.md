@@ -42,3 +42,24 @@ hanges are recorded under **Unreleased** until a version is tagged.
 
 ### Earlier implementation
 - Topics and post approval; OpenAI research, selection, writing and review; Prisma/PostgreSQL persistence; BullMQ/Redis worker and daily scheduler at 09:00 Asia/Kolkata; scheduled/manual execution metadata and unique daily keys.
+
+
+## Milestone 4.4 - Retry, lease and crash recovery
+
+### Added
+- Retry-aware scheduled generation with 3 BullMQ attempts and exponential backoff (30-second base delay).
+- PostgreSQL generation leases (`leaseExpiresAt`), heartbeat renewal and conditional expired-lease reclamation.
+- Attempt-version fencing using `attemptCount` to reject stale writes.
+- Bounded lease-aware handling for redelivered jobs whose database lease remains valid.
+- Isolated retry, concurrency, lease, crash and stale-worker verification scripts.
+
+### Verified locally (user reported)
+- Failed-run retry, completed-run reuse, concurrent reservation.
+- BullMQ retries, scheduler retry options and end-to-end transient-failure retry.
+- Crash after reservation: stalled BullMQ job recovered by Worker B, original run reclaimed at attempt 2, draft post created.
+- Simulated early redelivery and stale-worker fencing.
+
+### Known limitations
+- Early redelivery was simulated at the application level; real pre-expiry redelivery remains untested.
+- A resumed stale worker mid-request and extended DB/Redis outages remain untested.
+- Bounded waiting consumes a worker slot; nonblocking deferral is future work.
